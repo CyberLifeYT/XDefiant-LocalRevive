@@ -146,10 +146,18 @@ static DWORD WINAPI scan_thread(LPVOID p) {
 // entries; the resulting #DB is delivered to our VEH, where we force the
 // function's return value and return to the caller WITHOUT executing it and
 // WITHOUT modifying any code page.
-struct hw_hook { const char* label; unsigned rva; DWORD64 rax; LONG hits; };
+// mode SKIP: emulate `return rax` (pop return addr, don't run the function).
+// mode SETRAX: set rax, then let the hooked INSTRUCTION execute once (RF) and
+//   continue — used to override a value mid-function without skipping anything.
+enum { HK_SKIP = 0, HK_SETRAX = 1 };
+struct hw_hook { const char* label; unsigned rva; DWORD64 rax; int mode; LONG hits; };
 static struct hw_hook g_hooks[] = {
-    {"X509_verify_cert -> 1",      0x35e31e0, 1, 0}, // chain verify: return 1 (OK)
-    {"Curl_pin_peer_pubkey -> OK", 0x3bc3ce0, 0, 0}, // pin check: return CURLE_OK(0)
+    // Let X509_verify_cert RUN (so it builds ctx->chain; skipping it crashed
+    // downstream with a NULL chain). Instead override the caller
+    // (ssl_verify_cert_chain) where it consumes the result:
+    {"verify result -> 1",   0x3fba871, 1, HK_SETRAX, 0}, // mov ebp,eax : force eax=1
+    {"verify_result -> OK",  0x3fba886, 0, HK_SETRAX, 0}, // mov [s+0x668],eax : force eax=0 (X509_V_OK)
+    {"Curl_pin -> CURLE_OK", 0x3bc3ce0, 0, HK_SKIP,   0}, // pin leaf: skip, return 0
 };
 static unsigned char* g_img_base = NULL;
 
@@ -167,9 +175,14 @@ static LONG CALLBACK veh(PEXCEPTION_POINTERS ep) {
         if (g_img_base) {
             for (int i = 0; i < (int)(sizeof(g_hooks)/sizeof(g_hooks[0])); i++) {
                 if (c->Rip == (DWORD64)(g_img_base + g_hooks[i].rva)) {
-                    c->Rax  = g_hooks[i].rax;             // set return value
-                    c->Rip  = *(DWORD64*)c->Rsp;          // pop return address
-                    c->Rsp += 8;                          // ... off the stack
+                    if (g_hooks[i].mode == HK_SKIP) {
+                        c->Rax  = g_hooks[i].rax;         // return value
+                        c->Rip  = *(DWORD64*)c->Rsp;      // pop return address
+                        c->Rsp += 8;                      // ... off the stack
+                    } else { // HK_SETRAX: override rax, run the instruction once
+                        c->Rax    = g_hooks[i].rax;
+                        c->EFlags |= 0x10000;             // RF: don't re-trigger on this insn
+                    }
                     c->Dr6  = 0;                          // clear debug status
                     if (g_hooks[i].hits < 3) {
                         LONG n = InterlockedIncrement(&g_hooks[i].hits);
@@ -445,9 +458,10 @@ static void hwbp_arm_all(unsigned char* base, int* out_armed, int* out_kept) {
             if (GetThreadContext(h, &c)) {
                 c.Dr0 = (DWORD64)(base + g_hooks[0].rva);
                 c.Dr1 = (DWORD64)(base + g_hooks[1].rva);
-                // DR7: enable L0 (bit0) and L1 (bit2); clear RW/LEN fields for
-                // DR0/DR1 (bits 16-23) => execute breakpoint, length 1.
-                c.Dr7 = (c.Dr7 & ~(DWORD64)0x00ff00ffULL) | 0x5ULL;
+                c.Dr2 = (DWORD64)(base + g_hooks[2].rva);
+                // DR7: enable L0/L1/L2 (bits 0,2,4 = 0x15); clear RW/LEN fields
+                // for DR0-DR2 (bits 16-27) => execute breakpoints, length 1.
+                c.Dr7 = (c.Dr7 & ~(DWORD64)0x0fff00ffULL) | 0x15ULL;
                 c.Dr6 = 0;
                 c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
                 if (SetThreadContext(h, &c)) {
@@ -469,8 +483,8 @@ static void hwbp_arm_all(unsigned char* base, int* out_armed, int* out_kept) {
 static DWORD WINAPI hwbp_arm_thread(LPVOID p) {
     unsigned char* base = (unsigned char*)GetModuleHandleA(NULL);
     g_img_base = base;
-    stub_logf("hwbp: arm thread start base=%p DR0=%p DR1=%p", base,
-              base + g_hooks[0].rva, base + g_hooks[1].rva);
+    stub_logf("hwbp: arm thread start base=%p DR0=%p DR1=%p DR2=%p", base,
+              base + g_hooks[0].rva, base + g_hooks[1].rva, base + g_hooks[2].rva);
     int last_armed = -2, last_kept = -2, logged = 0;
     for (int i = 0; i < 4000; i++) {          // ~1000s of coverage, 250ms steps
         int armed = 0, kept = 0;
@@ -529,7 +543,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
         InitializeCriticalSection(&g_lock);
         g_init = 1;
         DisableThreadLibraryCalls(h);
-        stub_log("=== DllMain PROCESS_ATTACH (build: hwbp v6) ===");
+        stub_log("=== DllMain PROCESS_ATTACH (build: hwbp v7 (run+override)) ===");
         CloseHandle(CreateThread(NULL, 0, pin_patch_thread, NULL, 0, NULL));
         {   // log the game's launch command line: tells us which online flags
             // (-online / -login_ubiservices / -use_battlecat_flow ...) are set.
