@@ -88,8 +88,12 @@ static void scan_region(const unsigned char* base, SIZE_T size, FILE* f) {
     if (n >= 5) { buf[n] = 0; emit(f, base + size - n * 2, buf); }
 }
 
+static volatile LONG g_scan_started = 0;
+
+static void kick_scan(void);  // fwd
+
 static DWORD WINAPI scan_thread(LPVOID p) {
-    Sleep(25000);  // let the packer finish unpacking and the client reach init
+    // Triggered either by the fallback timer or by the deepest UPC call.
     stub_log("=== scan_thread: starting memory scan ===");
     FILE* f = fopen("upc_endpoints.txt", "w");
     if (!f) { stub_log("=== scan_thread: could not open output ==="); return 0; }
@@ -109,6 +113,7 @@ static DWORD WINAPI scan_thread(LPVOID p) {
             (mbi.Protect & readable)) {
             scan_region((const unsigned char*)mbi.BaseAddress, mbi.RegionSize, f);
             scanned += mbi.RegionSize;
+            fflush(f);  // flush as we go so a fast exit still leaves data
         }
         unsigned char* next = (unsigned char*)mbi.BaseAddress + mbi.RegionSize;
         if (next <= addr) break;
@@ -120,13 +125,24 @@ static DWORD WINAPI scan_thread(LPVOID p) {
     return 0;
 }
 
+static DWORD WINAPI timer_thread(LPVOID p) {
+    Sleep(9000);   // fallback: scan at 9s even if the deep call never comes
+    kick_scan();
+    return 0;
+}
+
+static void kick_scan(void) {
+    if (InterlockedExchange(&g_scan_started, 1) != 0) return;  // one-shot
+    CloseHandle(CreateThread(NULL, 0, scan_thread, NULL, 0, NULL));
+}
+
 BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
     if (reason == DLL_PROCESS_ATTACH) {
         InitializeCriticalSection(&g_lock);
         g_init = 1;
         DisableThreadLibraryCalls(h);
         stub_log("=== DllMain PROCESS_ATTACH ===");
-        CloseHandle(CreateThread(NULL, 0, scan_thread, NULL, 0, NULL));
+        CloseHandle(CreateThread(NULL, 0, timer_thread, NULL, 0, NULL));
     }
     return TRUE;
 }
@@ -173,7 +189,13 @@ STUB(UPC_InstallChunksOrderUpdate)
 STUB(UPC_InstallChunksOrderUpdate_Extended)
 STUB(UPC_InstallChunksPresenceCheck)
 STUB(UPC_InstallLanguageGet)
-STUB(UPC_InstallLanguageGet_Extended)
+// Deepest call the client reaches before it exits — scan right here so we
+// beat the self-close, and still return Ok.
+long long UPC_InstallLanguageGet_Extended(void) {
+    stub_log("UPC_InstallLanguageGet_Extended");
+    kick_scan();
+    return UPC_OK;
+}
 STUB(UPC_LaunchApp)
 STUB(UPC_MultiplayerInvite)
 STUB(UPC_MultiplayerInviteAnswer)
