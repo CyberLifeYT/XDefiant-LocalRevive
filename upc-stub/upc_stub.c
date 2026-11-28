@@ -260,6 +260,12 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
         g_init = 1;
         DisableThreadLibraryCalls(h);
         stub_log("=== DllMain PROCESS_ATTACH ===");
+        {   // log the game's launch command line: tells us which online flags
+            // (-online / -login_ubiservices / -use_battlecat_flow ...) are set.
+            char cl[1024]; const char* p = GetCommandLineA();
+            snprintf(cl, sizeof(cl), "cmdline: %s", p ? p : "(null)");
+            stub_log(cl);
+        }
         AddVectoredExceptionHandler(1, veh);  // log crashes (no live scanning)
 #ifdef UPC_STUB_DUMP_MODULE
         CloseHandle(CreateThread(NULL, 0, dump_thread, NULL, 0, NULL));
