@@ -22,11 +22,34 @@ static void log_hostport(const char* tag, const char* host, const char* svc) {
     netlog_line(line);
 }
 
+// ---- host redirect -------------------------------------------------------
+// When built with -DUPC_STUB_REDIRECT, the listed Ubisoft backend hosts are
+// resolved to 127.0.0.1 so a local mock/capture server sees the traffic. We
+// substitute the node string "127.0.0.1" into the real resolver, which yields
+// a well-formed loopback addrinfo without us building one by hand.
+static int should_redirect(const char* host) {
+#ifdef UPC_STUB_REDIRECT
+    if (!host) return 0;
+    // ubiservices REST + websocket + gaap, and the ubistatic online-config CDN.
+    if (strstr(host, "ubiservices.ubi.com")) return 1;   // public-, public-ws-, gaap.
+    if (strstr(host, "ubistatic"))           return 1;   // ubistatic-a.ubisoft.com
+    return 0;
+#else
+    (void)host; return 0;
+#endif
+}
+
 // ---- getaddrinfo (ANSI) ---------------------------------------------------
 typedef int (WSAAPI *getaddrinfo_t)(PCSTR, PCSTR, const ADDRINFOA*, PADDRINFOA*);
 static getaddrinfo_t real_getaddrinfo;
 static int WSAAPI hook_getaddrinfo(PCSTR node, PCSTR svc, const ADDRINFOA* hints, PADDRINFOA* res) {
     log_hostport("getaddrinfo", node, svc);
+    if (should_redirect(node)) {
+        char line[320];
+        snprintf(line, sizeof(line), "getaddrinfo REDIRECT %s -> 127.0.0.1", node);
+        netlog_line(line);
+        return real_getaddrinfo("127.0.0.1", svc, hints, res);
+    }
     return real_getaddrinfo(node, svc, hints, res);
 }
 
@@ -38,6 +61,12 @@ static int WSAAPI hook_GetAddrInfoW(PCWSTR node, PCWSTR svc, const ADDRINFOW* hi
     if (node) WideCharToMultiByte(CP_UTF8, 0, node, -1, h, sizeof(h) - 1, 0, 0);
     if (svc)  WideCharToMultiByte(CP_UTF8, 0, svc,  -1, s, sizeof(s) - 1, 0, 0);
     log_hostport("GetAddrInfoW", node ? h : 0, svc ? s : 0);
+    if (node && should_redirect(h)) {
+        char line[320];
+        snprintf(line, sizeof(line), "GetAddrInfoW REDIRECT %s -> 127.0.0.1", h);
+        netlog_line(line);
+        return real_GetAddrInfoW(L"127.0.0.1", svc, hints, res);
+    }
     return real_GetAddrInfoW(node, svc, hints, res);
 }
 

@@ -8,4 +8,5 @@ MINHOOK="vendor/minhook/src/hook.c vendor/minhook/src/buffer.c vendor/minhook/sr
 $CC $COMMON -o upc_r2_loader64.dll upc_stub.c
 $CC -DUPC_STUB_DUMP_MODULE $COMMON -o upc_r2_loader64_dumper.dll upc_stub.c
 $CC -DUPC_STUB_NETLOG $COMMON -o upc_r2_loader64_netlog.dll upc_stub.c netlog.c $MINHOOK -lws2_32
-echo "Built: upc_r2_loader64.dll (normal), _dumper.dll, _netlog.dll"
+$CC -DUPC_STUB_NETLOG -DUPC_STUB_REDIRECT $COMMON -o upc_r2_loader64_redirect.dll upc_stub.c netlog.c $MINHOOK -lws2_32
+echo "Built: upc_r2_loader64.dll (normal), _dumper.dll, _netlog.dll, _redirect.dll"
