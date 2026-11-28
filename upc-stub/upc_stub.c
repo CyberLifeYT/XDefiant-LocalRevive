@@ -226,7 +226,10 @@ long long UPC_ContextCreate(void* rcx, void* rdx, void* r8, void* r9) {
 }
 long long UPC_ApplicationIdGet(void* rcx, void* rdx, void* r8, void* r9) {
     stub_logv("UPC_ApplicationIdGet", rcx, rdx, r8, r9);
-    if (rdx) *(unsigned int*)rdx = g_app_id;
+    // NOTE: rdx here points at a real 64-bit pointer in the client's .data,
+    // not a uint32 app-id slot — writing it corrupted that pointer and the
+    // client crashed dereferencing 0x7ff6'0000<appid>. Leave rdx untouched;
+    // the app id travels via the return value / elsewhere. (void)g_app_id.
     return UPC_OK;
 }
 long long UPC_InstallChunkListGet(void* rcx, void* rdx, void* r8, void* r9) {
