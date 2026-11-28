@@ -174,6 +174,70 @@ static void kick_scan(void) {
     CloseHandle(CreateThread(NULL, 0, scan_thread, NULL, 0, NULL));
 }
 
+// ---- One-shot dump of the unpacked main module (code + rdata) -------------
+// After the packer runs, XDefiant.exe's .text/.rdata are populated in memory.
+// Those sections are MEM_IMAGE and stay mapped while the game runs, so dumping
+// them does NOT race the heap (unlike the earlier full scan). We write the
+// range [base, base+rdata_end] to xdefiant_unpacked.bin, zero-filling any gaps
+// so that file offset == RVA, plus a sidecar with the base and section table
+// for the disassembler.
+static DWORD WINAPI dump_thread(LPVOID p) {
+    Sleep(18000);  // let the client reach its stable, running UI first
+    unsigned char* base = (unsigned char*)GetModuleHandleA(NULL);
+    IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) { stub_log("dump: bad DOS magic"); return 0; }
+    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+    DWORD size_image = nt->OptionalHeader.SizeOfImage;
+
+    // Dump through the end of .rdata (start of .data) to keep it ~100MB: code,
+    // const data, vtables and strings — enough to disassemble the UPC handling.
+    IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    DWORD dump_end = 0;
+    FILE* s = fopen("xdefiant_unpacked.txt", "w");
+    if (s) {
+        fprintf(s, "base=%p size_image=0x%lX\n", (void*)base, (unsigned long)size_image);
+        for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+            char nm[9]; memcpy(nm, sec[i].Name, 8); nm[8] = 0;
+            fprintf(s, "sec %-8s rva=0x%lX vsize=0x%lX\n", nm,
+                    (unsigned long)sec[i].VirtualAddress, (unsigned long)sec[i].Misc.VirtualSize);
+            if (memcmp(nm, ".data", 5) == 0 && dump_end == 0)
+                dump_end = sec[i].VirtualAddress;  // stop at .data
+        }
+        fclose(s);
+    }
+    if (dump_end == 0 || dump_end > 0x7000000) dump_end = 0x6809000;  // fallback
+
+    FILE* f = fopen("xdefiant_unpacked.bin", "wb");
+    if (!f) { stub_log("dump: cannot open bin"); return 0; }
+    char zero[4096]; memset(zero, 0, sizeof(zero));
+    MEMORY_BASIC_INFORMATION mbi;
+    const DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                           PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                           PAGE_EXECUTE_WRITECOPY;
+    DWORD off = 0;
+    while (off < dump_end) {
+        unsigned char* a = base + off;
+        if (VirtualQuery(a, &mbi, sizeof(mbi)) == 0) break;
+        DWORD region = (DWORD)mbi.RegionSize;
+        if ((DWORD)((unsigned char*)mbi.BaseAddress + mbi.RegionSize - base) > dump_end)
+            region = dump_end - off;
+        int ok = (mbi.State == MEM_COMMIT) &&
+                 !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
+                 (mbi.Protect & readable);
+        if (ok) {
+            fwrite(a, 1, region, f);
+        } else {
+            DWORD left = region;
+            while (left) { DWORD n = left < sizeof(zero) ? left : sizeof(zero);
+                           fwrite(zero, 1, n, f); left -= n; }
+        }
+        off += region;
+    }
+    fclose(f);
+    stub_log("dump: xdefiant_unpacked.bin written");
+    return 0;
+}
+
 BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
     if (reason == DLL_PROCESS_ATTACH) {
         InitializeCriticalSection(&g_lock);
@@ -181,13 +245,16 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
         DisableThreadLibraryCalls(h);
         stub_log("=== DllMain PROCESS_ATTACH ===");
         AddVectoredExceptionHandler(1, veh);  // log crashes (no live scanning)
+#ifdef UPC_STUB_DUMP_MODULE
+        CloseHandle(CreateThread(NULL, 0, dump_thread, NULL, 0, NULL));
+#endif
     }
     return TRUE;
 }
 
 // Keep the scanner reachable for deliberate re-harvesting, silence unused
 // warnings when it is not wired to any trigger.
-static void upc_stub_unused_refs(void) { (void)kick_scan; (void)scan_thread; }
+static void upc_stub_unused_refs(void) { (void)kick_scan; (void)scan_thread; (void)dump_thread; }
 
 #define UPC_OK 0
 
