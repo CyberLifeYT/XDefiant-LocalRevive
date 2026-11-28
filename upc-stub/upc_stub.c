@@ -347,12 +347,61 @@ long long UPC_NameGet_Extended(void* rcx, void* rdx, void* r8, void* r9) {
 long long UPC_TicketGet_Extended(void* rcx, void* rdx, void* r8, void* r9) {
     stub_logv("UPC_TicketGet_Extended", rcx, rdx, r8, r9);
     if (rdx) *(const char**)rdx = g_ticket; return UPC_OK; }
+// ---- async callback queue -------------------------------------------------
+// UPC is asynchronous: functions like UPC_UserGet take a completion callback
+// (in r9) + user data (5th arg) and return a sync status; the client then pumps
+// the SDK, and the callback must fire with a result code for the operation to
+// be considered COMPLETE. In the real/Goldberg SDK UPC_Update drains the queue,
+// but THIS client never calls UPC_Update — it pumps UPC_EventNextPoll ~1000x a
+// run. So we fire pending callbacks from EventNextPoll. Callback ABI (Goldberg):
+//   void cb(unsigned long result, void* userData);   result 0 == success.
+// Not firing it is why the client sat on "Connecting": UserGet never completed.
+typedef void (*upc_cb_t)(unsigned long, void*);
+struct cb_entry { upc_cb_t fn; void* data; unsigned long result; };
+static struct cb_entry g_cbq[256];
+static volatile int g_cbq_head = 0, g_cbq_tail = 0;
+static volatile long g_cb_draining = 0;
+
+static void cb_enqueue(void* fn, void* data, unsigned long result) {
+    if (!fn) return;
+    if (g_init) EnterCriticalSection(&g_lock);
+    int next = (g_cbq_tail + 1) % 256;
+    if (next != g_cbq_head) {  // drop if full
+        g_cbq[g_cbq_tail].fn = (upc_cb_t)fn;
+        g_cbq[g_cbq_tail].data = data;
+        g_cbq[g_cbq_tail].result = result;
+        g_cbq_tail = next;
+    }
+    if (g_init) LeaveCriticalSection(&g_lock);
+}
+
+static void cb_drain(void) {
+    // Guard against re-entrancy: a fired callback may itself poll/enqueue.
+    if (InterlockedCompareExchange(&g_cb_draining, 1, 0) != 0) return;
+    for (;;) {
+        struct cb_entry e; int have = 0;
+        if (g_init) EnterCriticalSection(&g_lock);
+        if (g_cbq_head != g_cbq_tail) {
+            e = g_cbq[g_cbq_head];
+            g_cbq_head = (g_cbq_head + 1) % 256;
+            have = 1;
+        }
+        if (g_init) LeaveCriticalSection(&g_lock);
+        if (!have) break;
+        if (e.fn) e.fn(e.result, e.data);  // fire completion: cb(result, data)
+    }
+    InterlockedExchange(&g_cb_draining, 0);
+}
+
 // Event pump: -6 == "no event pending". Returning 0 (Ok) wrongly signalled an
 // event was present and left the client processing an empty/garbage event.
+// We also drain the async-callback queue here (see above).
 long long UPC_EventNextPoll(void* rcx, void* rdx, void* r8, void* r9) {
+    cb_drain();
     return -6;  // not logged (polled ~1000x/run)
 }
 long long UPC_Update(void* rcx, void* rdx, void* r8, void* r9) {
+    cb_drain();
     return UPC_OK;
 }
 long long UPC_ApplicationIdGet(void* rcx, void* rdx, void* r8, void* r9) {
@@ -377,13 +426,18 @@ long long UPC_InstallChunkListGet(void* rcx, void* rdx, void* r8, void* r9) {
 struct uplay_user { char* uplay_id; char* username; void* unknown; unsigned int* unknown_int; };
 static struct uplay_user g_user_obj;
 static unsigned int g_user_one = 1;
-long long UPC_UserGet(void* rcx, void* rdx, void* r8, void* r9) {
+// UPC_UserGet(context=rcx, optUserId=rdx, outUser=r8, callback=r9, callbackData=5th).
+// r9 is a real client .text pointer (the completion callback); the 5th arg (on
+// the stack) is its user data. We fill the user synchronously, then queue the
+// callback so it fires from the next EventNextPoll with result 0 (success).
+long long UPC_UserGet(void* rcx, void* rdx, void* r8, void* r9, void* cbdata) {
     stub_logv("UPC_UserGet", rcx, rdx, r8, r9);
     g_user_obj.uplay_id    = (char*)g_uplay_id;
     g_user_obj.username    = (char*)g_name;
     g_user_obj.unknown     = 0;
     g_user_obj.unknown_int = &g_user_one;
     if (r8) *(struct uplay_user**)r8 = &g_user_obj;
+    cb_enqueue(r9, cbdata, 0);  // complete UserGet asynchronously, success
     return 0x10000;
 }
 
