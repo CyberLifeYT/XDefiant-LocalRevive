@@ -238,6 +238,22 @@ static DWORD WINAPI dump_thread(LPVOID p) {
     return 0;
 }
 
+#ifdef UPC_STUB_NETLOG
+// Separate log file for network events; shares the same lock.
+void netlog_line(const char* s) {
+    if (!g_init) return;
+    EnterCriticalSection(&g_lock);
+    FILE* f = fopen("upc_netlog.txt", "a");
+    if (f) {
+        SYSTEMTIME st; GetLocalTime(&st);
+        fprintf(f, "%02d:%02d:%02d.%03d  %s\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, s);
+        fclose(f);
+    }
+    LeaveCriticalSection(&g_lock);
+}
+void netlog_start(void);
+#endif
+
 BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
     if (reason == DLL_PROCESS_ATTACH) {
         InitializeCriticalSection(&g_lock);
@@ -247,6 +263,9 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
         AddVectoredExceptionHandler(1, veh);  // log crashes (no live scanning)
 #ifdef UPC_STUB_DUMP_MODULE
         CloseHandle(CreateThread(NULL, 0, dump_thread, NULL, 0, NULL));
+#endif
+#ifdef UPC_STUB_NETLOG
+        netlog_start();
 #endif
     }
     return TRUE;

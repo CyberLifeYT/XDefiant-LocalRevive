@@ -4,3 +4,6 @@
 *.sdf*
 *.pem
 dumps/
+
+# build outputs
+upc-stub/*.dll
