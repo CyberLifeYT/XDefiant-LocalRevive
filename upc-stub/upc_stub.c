@@ -208,8 +208,16 @@ static void stub_logv(const char* fn, void* a, void* b, void* c, void* d) {
 
 static char g_ctx[8192];        // stand-in UPC context object (zeroed)
 static char g_empty_list[256];  // zeroed list header => count 0, items NULL
-static unsigned int g_app_id = 0;   // real Ubisoft app id TBD; 0 is accepted here
+static unsigned int g_app_id = 0;   // captured from UPC_Init; echoed back
 static const char* g_lang = "en-US";
+
+// UPC_Init(rcx=version, rdx=appId, r8=?, r9=0) per the register log. Capture
+// the app id the client registers so ApplicationIdGet can echo it back.
+long long UPC_Init(void* rcx, void* rdx, void* r8, void* r9) {
+    stub_logv("UPC_Init", rcx, rdx, r8, r9);
+    g_app_id = (unsigned int)(unsigned long long)rdx;
+    return UPC_OK;
+}
 
 long long UPC_ContextCreate(void* rcx, void* rdx, void* r8, void* r9) {
     stub_logv("UPC_ContextCreate", rcx, rdx, r8, r9);
@@ -256,7 +264,6 @@ STUB(UPC_FriendRemove)
 STUB(UPC_GPUScoreGet)
 STUB(UPC_IdGet)
 STUB(UPC_IdGet_Extended)
-STUB(UPC_Init)
 STUB(UPC_InstallChunkListFree)
 STUB(UPC_InstallChunksOrderUpdate)
 STUB(UPC_InstallChunksOrderUpdate_Extended)
