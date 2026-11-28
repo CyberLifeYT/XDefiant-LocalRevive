@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <tlhelp32.h>
 
 static CRITICAL_SECTION g_lock;
 static int g_init = 0;
@@ -137,12 +138,52 @@ static DWORD WINAPI scan_thread(LPVOID p) {
     return 0;
 }
 
+// ---- Hardware-breakpoint hooks (no code writes) --------------------------
+// XDefiant.exe packs its own code (.UBX sections) and write-protects the
+// unpacked .text: VirtualProtect(...anything) on it returns ERROR_ACCESS_DENIED
+// (confirmed; ACG is OFF and no user-mode anti-cheat is loaded). So we cannot
+// byte-patch. Instead we set CPU debug registers (DR0/DR1) on the two function
+// entries; the resulting #DB is delivered to our VEH, where we force the
+// function's return value and return to the caller WITHOUT executing it and
+// WITHOUT modifying any code page.
+struct hw_hook { const char* label; unsigned rva; DWORD64 rax; LONG hits; };
+static struct hw_hook g_hooks[] = {
+    {"X509_verify_cert -> 1",      0x35e31e0, 1, 0}, // chain verify: return 1 (OK)
+    {"Curl_pin_peer_pubkey -> OK", 0x3bc3ce0, 0, 0}, // pin check: return CURLE_OK(0)
+};
+static unsigned char* g_img_base = NULL;
+
 // Vectored exception handler: the client faults ~1s after init. We run the
 // scan *inside* the handler so the faulting thread is frozen at the crash
 // point with memory maximally populated, then let the game's own handler run.
 static volatile LONG g_crash_handled = 0;
 static LONG CALLBACK veh(PEXCEPTION_POINTERS ep) {
     DWORD code = ep->ExceptionRecord->ExceptionCode;
+
+    // Hardware-breakpoint hit (single-step / debug exception): if RIP is one of
+    // our hooked entries, emulate `return <rax>` to the caller and continue.
+    if (code == EXCEPTION_SINGLE_STEP /* 0x80000004, also DR hits */) {
+        CONTEXT* c = ep->ContextRecord;
+        if (g_img_base) {
+            for (int i = 0; i < (int)(sizeof(g_hooks)/sizeof(g_hooks[0])); i++) {
+                if (c->Rip == (DWORD64)(g_img_base + g_hooks[i].rva)) {
+                    c->Rax  = g_hooks[i].rax;             // set return value
+                    c->Rip  = *(DWORD64*)c->Rsp;          // pop return address
+                    c->Rsp += 8;                          // ... off the stack
+                    c->Dr6  = 0;                          // clear debug status
+                    if (g_hooks[i].hits < 3) {
+                        LONG n = InterlockedIncrement(&g_hooks[i].hits);
+                        stub_logf("hwbp: %s intercepted (hit %ld)", g_hooks[i].label, n);
+                    } else {
+                        InterlockedIncrement(&g_hooks[i].hits);
+                    }
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+            }
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
     if (code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_ILLEGAL_INSTRUCTION ||
         code == EXCEPTION_STACK_OVERFLOW || code == 0xC0000374 /* heap corruption */ ||
         code == EXCEPTION_PRIV_INSTRUCTION) {
@@ -383,6 +424,66 @@ static void diag_protect_denied(unsigned char* tgt) {
             stub_logf("diag: anti-cheat module loaded: %s", mods[i]);
 }
 
+// Arm DR0/DR1 execute breakpoints on every thread (existing + future), and
+// re-arm periodically in case the packer/anti-cheat scrubs the debug regs.
+static void hwbp_arm_all(unsigned char* base, int* out_armed, int* out_kept) {
+    int armed = 0, kept = 0;
+    DWORD mypid = GetCurrentProcessId();
+    DWORD mytid = GetCurrentThreadId();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) { *out_armed = -1; *out_kept = -1; return; }
+    THREADENTRY32 te; te.dwSize = sizeof(te);
+    if (Thread32First(snap, &te)) {
+        do {
+            if (te.th32OwnerProcessID != mypid) continue;
+            if (te.th32ThreadID == mytid) continue;
+            HANDLE h = OpenThread(THREAD_GET_CONTEXT|THREAD_SET_CONTEXT|
+                                  THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
+            if (!h) continue;
+            SuspendThread(h);
+            CONTEXT c; c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            if (GetThreadContext(h, &c)) {
+                c.Dr0 = (DWORD64)(base + g_hooks[0].rva);
+                c.Dr1 = (DWORD64)(base + g_hooks[1].rva);
+                // DR7: enable L0 (bit0) and L1 (bit2); clear RW/LEN fields for
+                // DR0/DR1 (bits 16-23) => execute breakpoint, length 1.
+                c.Dr7 = (c.Dr7 & ~(DWORD64)0x00ff00ffULL) | 0x5ULL;
+                c.Dr6 = 0;
+                c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+                if (SetThreadContext(h, &c)) {
+                    armed++;
+                    CONTEXT v; v.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+                    if (GetThreadContext(h, &v) &&
+                        v.Dr0 == (DWORD64)(base + g_hooks[0].rva) && (v.Dr7 & 0x1))
+                        kept++;
+                }
+            }
+            ResumeThread(h);
+            CloseHandle(h);
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+    *out_armed = armed; *out_kept = kept;
+}
+
+static DWORD WINAPI hwbp_arm_thread(LPVOID p) {
+    unsigned char* base = (unsigned char*)GetModuleHandleA(NULL);
+    g_img_base = base;
+    stub_logf("hwbp: arm thread start base=%p DR0=%p DR1=%p", base,
+              base + g_hooks[0].rva, base + g_hooks[1].rva);
+    int last_armed = -2, last_kept = -2, logged = 0;
+    for (int i = 0; i < 4000; i++) {          // ~1000s of coverage, 250ms steps
+        int armed = 0, kept = 0;
+        hwbp_arm_all(base, &armed, &kept);
+        if (logged < 6 && (armed != last_armed || kept != last_kept)) {
+            stub_logf("hwbp: armed %d threads, DRs retained on %d (re-check)", armed, kept);
+            last_armed = armed; last_kept = kept; logged++;
+        }
+        Sleep(250);
+    }
+    return 0;
+}
+
 static DWORD WINAPI pin_patch_thread(LPVOID p) {
     unsigned char* base = (unsigned char*)GetModuleHandleA(NULL);
     const int N = (int)(sizeof(g_patches)/sizeof(g_patches[0]));
@@ -428,7 +529,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
         InitializeCriticalSection(&g_lock);
         g_init = 1;
         DisableThreadLibraryCalls(h);
-        stub_log("=== DllMain PROCESS_ATTACH (build: patch v5 (protect diag)) ===");
+        stub_log("=== DllMain PROCESS_ATTACH (build: hwbp v6) ===");
         CloseHandle(CreateThread(NULL, 0, pin_patch_thread, NULL, 0, NULL));
         {   // log the game's launch command line: tells us which online flags
             // (-online / -login_ubiservices / -use_battlecat_flow ...) are set.
@@ -436,7 +537,8 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
             snprintf(cl, sizeof(cl), "cmdline: %s", p ? p : "(null)");
             stub_log(cl);
         }
-        AddVectoredExceptionHandler(1, veh);  // log crashes (no live scanning)
+        AddVectoredExceptionHandler(1, veh);  // hw-bp hooks + crash logging
+        CloseHandle(CreateThread(NULL, 0, hwbp_arm_thread, NULL, 0, NULL));
 #ifdef UPC_STUB_DUMP_MODULE
         CloseHandle(CreateThread(NULL, 0, dump_thread, NULL, 0, NULL));
 #endif
