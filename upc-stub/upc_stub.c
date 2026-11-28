@@ -156,17 +156,17 @@ static LONG CALLBACK veh(PEXCEPTION_POINTERS ep) {
                      (unsigned long)code, at, mod, base,
                      (unsigned long long)((char*)at - (char*)base), tried);
             stub_log(line);
-            InterlockedExchange(&g_scan_started, 1);  // claim the one-shot
-            run_scan();                                // full scan, frozen here
+            // NOTE: scanning here is disabled. The client now survives init and
+            // runs live; scanning its address space concurrently raced with the
+            // game freeing memory and itself faulted. We only LOG crashes now.
+            // To re-harvest strings, define UPC_STUB_SCAN_ON_CRASH at build time.
+#ifdef UPC_STUB_SCAN_ON_CRASH
+            InterlockedExchange(&g_scan_started, 1);
+            run_scan();
+#endif
         }
     }
-    return EXCEPTION_CONTINUE_SEARCH;  // let the game crash normally
-}
-
-static DWORD WINAPI timer_thread(LPVOID p) {
-    Sleep(9000);   // fallback: scan at 9s even if the deep call never comes
-    kick_scan();
-    return 0;
+    return EXCEPTION_CONTINUE_SEARCH;  // let the game's own handler run too
 }
 
 static void kick_scan(void) {
@@ -180,11 +180,14 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
         g_init = 1;
         DisableThreadLibraryCalls(h);
         stub_log("=== DllMain PROCESS_ATTACH ===");
-        AddVectoredExceptionHandler(1, veh);  // catch the crash, scan at fault
-        CloseHandle(CreateThread(NULL, 0, timer_thread, NULL, 0, NULL));
+        AddVectoredExceptionHandler(1, veh);  // log crashes (no live scanning)
     }
     return TRUE;
 }
+
+// Keep the scanner reachable for deliberate re-harvesting, silence unused
+// warnings when it is not wired to any trigger.
+static void upc_stub_unused_refs(void) { (void)kick_scan; (void)scan_thread; }
 
 #define UPC_OK 0
 
