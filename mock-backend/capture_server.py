@@ -71,7 +71,21 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def do_GET(self):
-        self._dump()
+        host, _ = self._dump()
+        # The real ubistatic CDN returns 404 for the Battlecat update manifest
+        # (Ubisoft removed it). A 404 means "no update to apply, proceed"; a
+        # 200 with unparseable JSON makes the client retry forever. Mimic 404.
+        if "/updates/" in self.path or self.path.endswith("manifest.json"):
+            body = b"<html><h1>Not Found</h1><p>The resource could not be found.</p></html>"
+            self.send_response(404)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except Exception:
+                pass
+            return
         self._respond(200, {})
 
     def do_POST(self):
