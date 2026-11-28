@@ -92,11 +92,10 @@ static volatile LONG g_scan_started = 0;
 
 static void kick_scan(void);  // fwd
 
-static DWORD WINAPI scan_thread(LPVOID p) {
-    // Triggered either by the fallback timer or by the deepest UPC call.
-    stub_log("=== scan_thread: starting memory scan ===");
+static void run_scan(void) {
+    stub_log("=== run_scan: starting memory scan ===");
     FILE* f = fopen("upc_endpoints.txt", "w");
-    if (!f) { stub_log("=== scan_thread: could not open output ==="); return 0; }
+    if (!f) { stub_log("=== run_scan: could not open output ==="); return; }
     fprintf(f, "# XDefiant in-process memory scan (interesting strings only)\n");
     SYSTEM_INFO si; GetSystemInfo(&si);
     unsigned char* addr = (unsigned char*)si.lpMinimumApplicationAddress;
@@ -121,8 +120,45 @@ static DWORD WINAPI scan_thread(LPVOID p) {
     }
     fprintf(f, "# scan complete: %llu bytes committed\n", scanned);
     fclose(f);
-    stub_log("=== scan_thread: scan complete ===");
+    stub_log("=== run_scan: scan complete ===");
+}
+
+static DWORD WINAPI scan_thread(LPVOID p) {
+    run_scan();
     return 0;
+}
+
+// Vectored exception handler: the client faults ~1s after init. We run the
+// scan *inside* the handler so the faulting thread is frozen at the crash
+// point with memory maximally populated, then let the game's own handler run.
+static volatile LONG g_crash_handled = 0;
+static LONG CALLBACK veh(PEXCEPTION_POINTERS ep) {
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_ILLEGAL_INSTRUCTION ||
+        code == EXCEPTION_STACK_OVERFLOW || code == 0xC0000374 /* heap corruption */ ||
+        code == EXCEPTION_PRIV_INSTRUCTION) {
+        if (InterlockedExchange(&g_crash_handled, 1) == 0) {
+            void* at = ep->ExceptionRecord->ExceptionAddress;
+            MEMORY_BASIC_INFORMATION mbi; char mod[MAX_PATH] = "?";
+            void* base = NULL;
+            if (VirtualQuery(at, &mbi, sizeof(mbi))) {
+                base = mbi.AllocationBase;
+                GetModuleFileNameA((HMODULE)mbi.AllocationBase, mod, MAX_PATH);
+            }
+            void* tried = NULL;
+            if (code == EXCEPTION_ACCESS_VIOLATION &&
+                ep->ExceptionRecord->NumberParameters >= 2)
+                tried = (void*)ep->ExceptionRecord->ExceptionInformation[1];
+            char line[800];
+            wsprintfA(line, "EXCEPTION code=0x%08lX at=%p module=%s base=%p off=0x%llX accessed=%p",
+                      code, at, mod, base,
+                      (unsigned long long)((char*)at - (char*)base), tried);
+            stub_log(line);
+            InterlockedExchange(&g_scan_started, 1);  // claim the one-shot
+            run_scan();                                // full scan, frozen here
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;  // let the game crash normally
 }
 
 static DWORD WINAPI timer_thread(LPVOID p) {
@@ -142,6 +178,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
         g_init = 1;
         DisableThreadLibraryCalls(h);
         stub_log("=== DllMain PROCESS_ATTACH ===");
+        AddVectoredExceptionHandler(1, veh);  // catch the crash, scan at fault
         CloseHandle(CreateThread(NULL, 0, timer_thread, NULL, 0, NULL));
     }
     return TRUE;
