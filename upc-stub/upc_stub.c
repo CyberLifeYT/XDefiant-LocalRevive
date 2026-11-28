@@ -4,6 +4,7 @@
 // run tell us call order and the exact out-param contracts to implement next.
 #include <windows.h>
 #include <stdio.h>
+#include <stdarg.h>
 
 static CRITICAL_SECTION g_lock;
 static int g_init = 0;
@@ -18,6 +19,14 @@ static void stub_log(const char* fn) {
         fclose(f);
     }
     LeaveCriticalSection(&g_lock);
+}
+
+static void stub_logf(const char* fmt, ...) {
+    char buf[512];
+    va_list ap; va_start(ap, fmt);
+    _vsnprintf(buf, sizeof(buf)-1, fmt, ap); buf[sizeof(buf)-1] = 0;
+    va_end(ap);
+    stub_log(buf);
 }
 
 // ---- In-process memory scanner -------------------------------------------
@@ -262,9 +271,6 @@ void netlog_start(void);
 // the client accepts our local server's cert (already CA-trusted via the mock
 // CA install). Found at module RVA 0x3bc4ce0 in the unpacked image; we verify
 // the expected prologue before patching so a different build is left alone.
-#define PIN_RVA 0x3bc4ce0
-static const unsigned char PIN_EXPECT[12] =
-    {0x40,0x53,0x55,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57}; // push rbx..r15
 static int page_readable(void* p, SIZE_T len) {
     MEMORY_BASIC_INFORMATION mbi;
     if (!VirtualQuery(p, &mbi, sizeof(mbi))) return 0;
@@ -274,26 +280,101 @@ static int page_readable(void* p, SIZE_T len) {
     if (!(mbi.Protect & ok)) return 0;
     (void)len; return 1;
 }
+
+// A module-relative byte patch, guarded by an expected prologue so a different
+// game build is left untouched.
+struct byte_patch {
+    const char*          label;
+    unsigned             rva;
+    const unsigned char* expect;   // prologue we must see before patching
+    unsigned             expect_len;
+    const unsigned char* repl;     // bytes we write
+    unsigned             repl_len;
+    int                  done;
+};
+
+// (1) TLS pinning: curl Curl_pin_peer_pubkey() returns CURLE_OK(0) on match /
+//     CURLE_SSL_PINNEDPUBKEYNOTMATCH on mismatch. `xor eax,eax; ret` => always
+//     "match". RVA 0x3bc4ce0 in the unpacked image.
+static const unsigned char PIN_EXPECT[12] =
+    {0x40,0x53,0x55,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57}; // push rbx..r15
+static const unsigned char PIN_REPL[3]   = {0x31,0xC0,0xC3};       // xor eax,eax; ret
+
+// (2) CA-trust: OpenSSL X509_verify_cert(X509_STORE_CTX*) returns 1 on a valid
+//     chain, <=0 otherwise. The ubiservices login handle has an EMPTY trust
+//     store, so chain verify fails and the client aborts the handshake with a
+//     TLSV1_ALERT_UNKNOWN_CA (before the pin check even runs). `mov eax,1; ret`
+//     => chain always "verified"; ctx->error stays X509_V_OK so the post-check
+//     and SSL_get_verify_result pass too. RVA 0x35e41e0; found via the
+//     app_verify_callback/X509_verify_cert branch in ssl_verify_cert_chain.
+//     Harmless to the already-trusted ubistatic CDN handshake and to the game
+//     server (which uses its own, separate verification path).
+static const unsigned char X509_EXPECT[12] =
+    {0x48,0x89,0x5C,0x24,0x20,0x56,0x48,0x83,0xEC,0x30,0x48,0x8B};
+static const unsigned char X509_REPL[6]    = {0xB8,0x01,0x00,0x00,0x00,0xC3}; // mov eax,1; ret
+
+static struct byte_patch g_patches[] = {
+    {"Curl_pin_peer_pubkey -> CURLE_OK", 0x3bc4ce0,
+     PIN_EXPECT, sizeof(PIN_EXPECT), PIN_REPL, sizeof(PIN_REPL), 0},
+    {"X509_verify_cert -> return 1",     0x35e41e0,
+     X509_EXPECT, sizeof(X509_EXPECT), X509_REPL, sizeof(X509_REPL), 0},
+};
+
+static void diag_dump(unsigned char* tgt, const char* label) {
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery(tgt, &mbi, sizeof(mbi))) {
+        stub_logf("diag: %s VirtualQuery failed err=%lu", label, GetLastError());
+        return;
+    }
+    char bytes[64] = {0};
+    int readable = (mbi.State==MEM_COMMIT) &&
+        (mbi.Protect & (PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_READONLY|
+                        PAGE_READWRITE|PAGE_EXECUTE_WRITECOPY|PAGE_WRITECOPY));
+    if (readable) {
+        for (int j=0;j<12;j++) { char h[4]; snprintf(h,sizeof(h),"%02x ",tgt[j]); strcat(bytes,h); }
+    } else {
+        strcpy(bytes,"(not readable)");
+    }
+    stub_logf("diag: %s tgt=%p State=%#lx Protect=%#lx Alloc=%#lx bytes=%s",
+              label, tgt, mbi.State, mbi.Protect, mbi.AllocationProtect, bytes);
+}
+
 static DWORD WINAPI pin_patch_thread(LPVOID p) {
     unsigned char* base = (unsigned char*)GetModuleHandleA(NULL);
-    unsigned char* tgt = base + PIN_RVA;
-    for (int i = 0; i < 240; i++) {               // up to ~120s, 500ms steps
-        if (page_readable(tgt, 16) &&
-            memcmp(tgt, PIN_EXPECT, sizeof(PIN_EXPECT)) == 0) {
-            DWORD old;
-            if (VirtualProtect(tgt, 3, PAGE_EXECUTE_READWRITE, &old)) {
-                tgt[0] = 0x31; tgt[1] = 0xC0; tgt[2] = 0xC3;  // xor eax,eax; ret
-                VirtualProtect(tgt, 3, old, &old);
-                FlushInstructionCache(GetCurrentProcess(), tgt, 3);
-                stub_log("pin: Curl_pin_peer_pubkey patched -> return CURLE_OK");
+    const int N = (int)(sizeof(g_patches)/sizeof(g_patches[0]));
+    stub_logf("patch: thread start base=%p (%d targets)", base, N);
+    for (int i = 0; i < 1200; i++) {              // up to ~600s, 500ms steps
+        int remaining = 0;
+        for (int k = 0; k < N; k++) {
+            struct byte_patch* bp = &g_patches[k];
+            if (bp->done) continue;
+            unsigned char* tgt = base + bp->rva;
+            if (page_readable(tgt, 16) &&
+                memcmp(tgt, bp->expect, bp->expect_len) == 0) {
+                DWORD old;
+                if (VirtualProtect(tgt, bp->repl_len, PAGE_EXECUTE_READWRITE, &old)) {
+                    memcpy(tgt, bp->repl, bp->repl_len);
+                    VirtualProtect(tgt, bp->repl_len, old, &old);
+                    FlushInstructionCache(GetCurrentProcess(), tgt, bp->repl_len);
+                    stub_logf("patch: %s (rva %#x) APPLIED", bp->label, bp->rva);
+                } else {
+                    stub_logf("patch: %s VirtualProtect failed err=%lu", bp->label, GetLastError());
+                }
+                bp->done = 1;
             } else {
-                stub_log("pin: VirtualProtect failed");
+                remaining++;
+                // Diagnose the live state of each still-unmatched target at
+                // 0s, ~5s, ~15s, ~30s, ~60s so we see WHY it won't match.
+                if (i==0 || i==10 || i==30 || i==60 || i==120)
+                    diag_dump(tgt, bp->label);
             }
-            return 0;
         }
+        if (!remaining) return 0;
         Sleep(500);
     }
-    stub_log("pin: target prologue never matched (NOT patched)");
+    for (int k = 0; k < N; k++)
+        if (!g_patches[k].done)
+            stub_logf("patch: %s prologue never matched (NOT patched)", g_patches[k].label);
     return 0;
 }
 
@@ -302,7 +383,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
         InitializeCriticalSection(&g_lock);
         g_init = 1;
         DisableThreadLibraryCalls(h);
-        stub_log("=== DllMain PROCESS_ATTACH ===");
+        stub_log("=== DllMain PROCESS_ATTACH (build: patch-diag v3) ===");
         CloseHandle(CreateThread(NULL, 0, pin_patch_thread, NULL, 0, NULL));
         {   // log the game's launch command line: tells us which online flags
             // (-online / -login_ubiservices / -use_battlecat_flow ...) are set.
