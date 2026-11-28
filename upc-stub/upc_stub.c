@@ -254,12 +254,56 @@ void netlog_line(const char* s) {
 void netlog_start(void);
 #endif
 
+// ---- TLS pinning bypass ---------------------------------------------------
+// The ubiservices SDK pins the server public key via curl's
+// CURLOPT_PINNEDPUBLICKEY; the check is curl's Curl_pin_peer_pubkey(), which
+// returns CURLE_OK(0) on match and CURLE_SSL_PINNEDPUBKEYNOTMATCH on mismatch.
+// We patch its entry to `xor eax,eax; ret` so it always reports a match, so
+// the client accepts our local server's cert (already CA-trusted via the mock
+// CA install). Found at module RVA 0x3bc4ce0 in the unpacked image; we verify
+// the expected prologue before patching so a different build is left alone.
+#define PIN_RVA 0x3bc4ce0
+static const unsigned char PIN_EXPECT[12] =
+    {0x40,0x53,0x55,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57}; // push rbx..r15
+static int page_readable(void* p, SIZE_T len) {
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery(p, &mbi, sizeof(mbi))) return 0;
+    if (mbi.State != MEM_COMMIT) return 0;
+    DWORD ok = PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_READONLY|
+               PAGE_READWRITE|PAGE_EXECUTE_WRITECOPY|PAGE_WRITECOPY|PAGE_EXECUTE;
+    if (!(mbi.Protect & ok)) return 0;
+    (void)len; return 1;
+}
+static DWORD WINAPI pin_patch_thread(LPVOID p) {
+    unsigned char* base = (unsigned char*)GetModuleHandleA(NULL);
+    unsigned char* tgt = base + PIN_RVA;
+    for (int i = 0; i < 240; i++) {               // up to ~120s, 500ms steps
+        if (page_readable(tgt, 16) &&
+            memcmp(tgt, PIN_EXPECT, sizeof(PIN_EXPECT)) == 0) {
+            DWORD old;
+            if (VirtualProtect(tgt, 3, PAGE_EXECUTE_READWRITE, &old)) {
+                tgt[0] = 0x31; tgt[1] = 0xC0; tgt[2] = 0xC3;  // xor eax,eax; ret
+                VirtualProtect(tgt, 3, old, &old);
+                FlushInstructionCache(GetCurrentProcess(), tgt, 3);
+                stub_log("pin: Curl_pin_peer_pubkey patched -> return CURLE_OK");
+            } else {
+                stub_log("pin: VirtualProtect failed");
+            }
+            return 0;
+        }
+        Sleep(500);
+    }
+    stub_log("pin: target prologue never matched (NOT patched)");
+    return 0;
+}
+
 BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
     if (reason == DLL_PROCESS_ATTACH) {
         InitializeCriticalSection(&g_lock);
         g_init = 1;
         DisableThreadLibraryCalls(h);
         stub_log("=== DllMain PROCESS_ATTACH ===");
+        CloseHandle(CreateThread(NULL, 0, pin_patch_thread, NULL, 0, NULL));
         {   // log the game's launch command line: tells us which online flags
             // (-online / -login_ubiservices / -use_battlecat_flow ...) are set.
             char cl[1024]; const char* p = GetCommandLineA();
