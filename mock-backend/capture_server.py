@@ -91,12 +91,36 @@ def parameters_json(path):
         groups += [x for x in g.split(",") if x]
     if not groups:
         groups = ["us-staging"]
-    # per-group field seeds (best-effort; refined from client parse errors)
+    # Feature switches (us-sdkClientFeaturesSwitches). Switch IDs confirmed in the
+    # binary: createSession, websocket, notifications, notificationDynamicUpdate,
+    # telemetry, populations, presence, playCasual, primaryStore, secondaryStore,
+    # keyService. We KEEP createSession on (off => "Session invalidated") and turn
+    # OFF the live services whose jobs stall login offline. Each value is given in
+    # several shapes (bool + {enabled} + env-keyed) so whichever the parser reads
+    # takes effect.
+    def sw(on):
+        return {"enabled": on, "value": on, "Standard": on, "state": on}
+    feature_switches = {
+        "createSession": sw(True),
+        "websocket": sw(False),
+        "notifications": sw(False),
+        "notificationDynamicUpdate": sw(False),
+        "telemetry": sw(False),
+        "populations": sw(False),
+        "presence": sw(False),
+        "playCasual": sw(True),
+        "primaryStore": sw(False),
+        "secondaryStore": sw(False),
+        "keyService": sw(False),
+    }
+    # per-group field seeds (best-effort; refined from the engine log / parse errors)
     seeds = {
+        "us-sdkClientFeaturesSwitches": feature_switches,
         "battlecat-serverMaintenanceStatus": {
             "isInMaintenance": False,
             "maintenanceStatus": "none",
             "status": "available",
+            "inMaintenance": False,
         },
         "battlecat-serverEnvironmentSettings": {
             "serverEnvironment": "prod",
