@@ -269,7 +269,7 @@ void netlog_start(void);
 // returns CURLE_OK(0) on match and CURLE_SSL_PINNEDPUBKEYNOTMATCH on mismatch.
 // We patch its entry to `xor eax,eax; ret` so it always reports a match, so
 // the client accepts our local server's cert (already CA-trusted via the mock
-// CA install). Found at module RVA 0x3bc4ce0 in the unpacked image; we verify
+// CA install). Found at module RVA 0x3bc3ce0 in the unpacked image; we verify
 // the expected prologue before patching so a different build is left alone.
 static int page_readable(void* p, SIZE_T len) {
     MEMORY_BASIC_INFORMATION mbi;
@@ -295,7 +295,7 @@ struct byte_patch {
 
 // (1) TLS pinning: curl Curl_pin_peer_pubkey() returns CURLE_OK(0) on match /
 //     CURLE_SSL_PINNEDPUBKEYNOTMATCH on mismatch. `xor eax,eax; ret` => always
-//     "match". RVA 0x3bc4ce0 in the unpacked image.
+//     "match". RVA 0x3bc3ce0 in the unpacked image.
 static const unsigned char PIN_EXPECT[12] =
     {0x40,0x53,0x55,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57}; // push rbx..r15
 static const unsigned char PIN_REPL[3]   = {0x31,0xC0,0xC3};       // xor eax,eax; ret
@@ -305,7 +305,7 @@ static const unsigned char PIN_REPL[3]   = {0x31,0xC0,0xC3};       // xor eax,ea
 //     store, so chain verify fails and the client aborts the handshake with a
 //     TLSV1_ALERT_UNKNOWN_CA (before the pin check even runs). `mov eax,1; ret`
 //     => chain always "verified"; ctx->error stays X509_V_OK so the post-check
-//     and SSL_get_verify_result pass too. RVA 0x35e41e0; found via the
+//     and SSL_get_verify_result pass too. RVA 0x35e31e0; found via the
 //     app_verify_callback/X509_verify_cert branch in ssl_verify_cert_chain.
 //     Harmless to the already-trusted ubistatic CDN handshake and to the game
 //     server (which uses its own, separate verification path).
@@ -314,9 +314,9 @@ static const unsigned char X509_EXPECT[12] =
 static const unsigned char X509_REPL[6]    = {0xB8,0x01,0x00,0x00,0x00,0xC3}; // mov eax,1; ret
 
 static struct byte_patch g_patches[] = {
-    {"Curl_pin_peer_pubkey -> CURLE_OK", 0x3bc4ce0,
+    {"Curl_pin_peer_pubkey -> CURLE_OK", 0x3bc3ce0,
      PIN_EXPECT, sizeof(PIN_EXPECT), PIN_REPL, sizeof(PIN_REPL), 0},
-    {"X509_verify_cert -> return 1",     0x35e41e0,
+    {"X509_verify_cert -> return 1",     0x35e31e0,
      X509_EXPECT, sizeof(X509_EXPECT), X509_REPL, sizeof(X509_REPL), 0},
 };
 
@@ -383,7 +383,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
         InitializeCriticalSection(&g_lock);
         g_init = 1;
         DisableThreadLibraryCalls(h);
-        stub_log("=== DllMain PROCESS_ATTACH (build: patch-diag v3) ===");
+        stub_log("=== DllMain PROCESS_ATTACH (build: patch v4 (RVA fix)) ===");
         CloseHandle(CreateThread(NULL, 0, pin_patch_thread, NULL, 0, NULL));
         {   // log the game's launch command line: tells us which online flags
             // (-online / -login_ubiservices / -use_battlecat_flow ...) are set.
