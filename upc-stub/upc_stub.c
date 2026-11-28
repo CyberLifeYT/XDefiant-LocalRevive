@@ -149,10 +149,12 @@ static LONG CALLBACK veh(PEXCEPTION_POINTERS ep) {
             if (code == EXCEPTION_ACCESS_VIOLATION &&
                 ep->ExceptionRecord->NumberParameters >= 2)
                 tried = (void*)ep->ExceptionRecord->ExceptionInformation[1];
+            // wsprintfA has no %ll/%p; use the CRT's snprintf for 64-bit fields.
             char line[800];
-            wsprintfA(line, "EXCEPTION code=0x%08lX at=%p module=%s base=%p off=0x%llX accessed=%p",
-                      code, at, mod, base,
-                      (unsigned long long)((char*)at - (char*)base), tried);
+            snprintf(line, sizeof(line),
+                     "EXCEPTION code=0x%08lX at=%p module=%s base=%p off=0x%llX accessed=%p",
+                     (unsigned long)code, at, mod, base,
+                     (unsigned long long)((char*)at - (char*)base), tried);
             stub_log(line);
             InterlockedExchange(&g_scan_started, 1);  // claim the one-shot
             run_scan();                                // full scan, frozen here
