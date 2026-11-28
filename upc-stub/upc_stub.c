@@ -295,22 +295,53 @@ static void stub_logv(const char* fn, void* a, void* b, void* c, void* d) {
 // untouched, so the client read a NULL context and crashed. Here we hand back
 // a non-null (zeroed) context object and valid-but-empty results.
 
+// Identity returned to the client. Matches the Goldberg R2 emulator contract
+// (real upc.h / uplay_r2). These can later be made user-configurable (custom
+// names were a project goal); the ticket is accepted by our own mock backend.
 static char g_ctx[8192];        // stand-in UPC context object (zeroed)
 static char g_empty_list[256];  // zeroed list header => count 0, items NULL
-static unsigned int g_app_id = 0;   // captured from UPC_Init; echoed back
-static const char* g_lang = "en-US";
+static unsigned int g_app_id = 0;   // captured from UPC_Init
+static const char* g_lang      = "en-US";
+static const char* g_uplay_id  = "80f33a39-e682-4d1f-b693-39267e890df2";
+static const char* g_name      = "LocalPlayer";
+static const char* g_ticket    = "LOCALREVIVE_TICKET";
 
-// UPC_Init(rcx=version, rdx=appId, r8=?, r9=0) per the register log. Capture
-// the app id the client registers so ApplicationIdGet can echo it back.
+// UPC_Init(version, appId) -> UPC_InitResult_Ok(0).
 long long UPC_Init(void* rcx, void* rdx, void* r8, void* r9) {
     stub_logv("UPC_Init", rcx, rdx, r8, r9);
     g_app_id = (unsigned int)(unsigned long long)rdx;
     return UPC_OK;
 }
 
+// UPC_ContextCreate(version, optSetting) -> returns the context handle in RAX
+// (it is NOT an out-parameter). Earlier we wrongly wrote it into the arg.
 long long UPC_ContextCreate(void* rcx, void* rdx, void* r8, void* r9) {
     stub_logv("UPC_ContextCreate", rcx, rdx, r8, r9);
-    if (rdx) *(void**)rdx = g_ctx;   // give the client a non-null handle
+    return (long long)(void*)g_ctx;
+}
+// Identity getters that return the string directly (RAX).
+long long UPC_IdGet(void* rcx, void* rdx, void* r8, void* r9) {
+    stub_logv("UPC_IdGet", rcx, rdx, r8, r9); return (long long)(void*)g_uplay_id; }
+long long UPC_NameGet(void* rcx, void* rdx, void* r8, void* r9) {
+    stub_logv("UPC_NameGet", rcx, rdx, r8, r9); return (long long)(void*)g_name; }
+long long UPC_TicketGet(void* rcx, void* rdx, void* r8, void* r9) {
+    stub_logv("UPC_TicketGet", rcx, rdx, r8, r9); return (long long)(void*)g_ticket; }
+// _Extended variants write the string through the out-pointer (rdx) and return 0.
+long long UPC_IdGet_Extended(void* rcx, void* rdx, void* r8, void* r9) {
+    stub_logv("UPC_IdGet_Extended", rcx, rdx, r8, r9);
+    if (rdx) *(const char**)rdx = g_uplay_id; return UPC_OK; }
+long long UPC_NameGet_Extended(void* rcx, void* rdx, void* r8, void* r9) {
+    stub_logv("UPC_NameGet_Extended", rcx, rdx, r8, r9);
+    if (rdx) *(const char**)rdx = g_name; return UPC_OK; }
+long long UPC_TicketGet_Extended(void* rcx, void* rdx, void* r8, void* r9) {
+    stub_logv("UPC_TicketGet_Extended", rcx, rdx, r8, r9);
+    if (rdx) *(const char**)rdx = g_ticket; return UPC_OK; }
+// Event pump: -6 == "no event pending". Returning 0 (Ok) wrongly signalled an
+// event was present and left the client processing an empty/garbage event.
+long long UPC_EventNextPoll(void* rcx, void* rdx, void* r8, void* r9) {
+    return -6;  // not logged (polled ~1000x/run)
+}
+long long UPC_Update(void* rcx, void* rdx, void* r8, void* r9) {
     return UPC_OK;
 }
 long long UPC_ApplicationIdGet(void* rcx, void* rdx, void* r8, void* r9) {
@@ -327,17 +358,22 @@ long long UPC_InstallChunkListGet(void* rcx, void* rdx, void* r8, void* r9) {
     return UPC_OK;
 }
 
-// The frontend "wait for login" state polls for a signed-in user. The register
-// log shows UPC_UserGet(rcx=0, rdx=0, r8=<out UPC_User**>, r9=<const .rdata>).
-// Hand back a pointer to a large zeroed UPC_User so the client sees a present
-// user and advances toward ticket/login. Any field it requires that must be
-// non-null will surface as a crash whose faulting address = g_user + offset,
-// which tells us exactly which field to populate next.
-static char g_user[8192];  // stand-in UPC_User (zeroed)
+// UPC_UserGet(context, optUserId, outUser (r8), callback, callbackData).
+// Returns the uplay_user struct { char* uplay_id; char* username; void* unknown;
+// uint32_t* unknown_int(=1) } through *outUser and returns 0x10000, matching the
+// real SDK / Goldberg R2. A static instance is fine (the client calls UserFree,
+// which our stub no-ops, so nothing frees these).
+struct uplay_user { char* uplay_id; char* username; void* unknown; unsigned int* unknown_int; };
+static struct uplay_user g_user_obj;
+static unsigned int g_user_one = 1;
 long long UPC_UserGet(void* rcx, void* rdx, void* r8, void* r9) {
     stub_logv("UPC_UserGet", rcx, rdx, r8, r9);
-    if (r8) *(void**)r8 = g_user;
-    return UPC_OK;
+    g_user_obj.uplay_id    = (char*)g_uplay_id;
+    g_user_obj.username    = (char*)g_name;
+    g_user_obj.unknown     = 0;
+    g_user_obj.unknown_int = &g_user_one;
+    if (r8) *(struct uplay_user**)r8 = &g_user_obj;
+    return 0x10000;
 }
 
 STUB(UPC_AchievementImageFree)
@@ -357,7 +393,6 @@ STUB(UPC_EmailGet)
 STUB(UPC_EmailGet_Extended)
 STUB(UPC_ErrorToString)
 STUB(UPC_EventNextPeek)
-STUB(UPC_EventNextPoll)
 STUB(UPC_EventRegisterHandler)
 STUB(UPC_EventUnregisterHandler)
 STUB(UPC_FriendAdd)
@@ -367,8 +402,6 @@ STUB(UPC_FriendListFree)
 STUB(UPC_FriendListGet)
 STUB(UPC_FriendRemove)
 STUB(UPC_GPUScoreGet)
-STUB(UPC_IdGet)
-STUB(UPC_IdGet_Extended)
 STUB(UPC_InstallChunkListFree)
 STUB(UPC_InstallChunksOrderUpdate)
 STUB(UPC_InstallChunksOrderUpdate_Extended)
@@ -390,8 +423,6 @@ STUB(UPC_MultiplayerSessionFree)
 STUB(UPC_MultiplayerSessionGet)
 STUB(UPC_MultiplayerSessionSet)
 STUB(UPC_MultiplayerSessionSet_Extended)
-STUB(UPC_NameGet)
-STUB(UPC_NameGet_Extended)
 STUB(UPC_OverlayBrowserUrlShow)
 STUB(UPC_OverlayFriendInvitationShow)
 STUB(UPC_OverlayFriendInvitationShow_Extended)
@@ -436,10 +467,7 @@ STUB(UPC_StreamingNetworkDelayRoundtripGet)
 STUB(UPC_StreamingResolutionFree)
 STUB(UPC_StreamingResolutionGet)
 STUB(UPC_StreamingTypeGet)
-STUB(UPC_TicketGet)
-STUB(UPC_TicketGet_Extended)
 STUB(UPC_Uninit)
-STUB(UPC_Update)
 STUB(UPC_UserFree)
 STUB(UPC_UserPlayedWithAdd)
 STUB(UPC_UserPlayedWithAdd_Extended)
