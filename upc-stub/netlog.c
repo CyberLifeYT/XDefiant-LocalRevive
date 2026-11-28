@@ -73,6 +73,32 @@ static int WSAAPI hook_WSAConnect(SOCKET s, const struct sockaddr* name, int len
     return real_WSAConnect(s, name, len, cd, cad, sq, gq);
 }
 
+// ---- WinHTTP: capture full request URLs (host + verb + path) --------------
+typedef void* HINTERNETx;
+typedef HINTERNETx (WINAPI *WinHttpConnect_t)(HINTERNETx, LPCWSTR, WORD, DWORD);
+static WinHttpConnect_t real_WinHttpConnect;
+static HINTERNETx WINAPI hook_WinHttpConnect(HINTERNETx s, LPCWSTR server, WORD port, DWORD r) {
+    char h[256] = {0};
+    if (server) WideCharToMultiByte(CP_UTF8, 0, server, -1, h, sizeof(h) - 1, 0, 0);
+    char line[320];
+    snprintf(line, sizeof(line), "WinHttpConnect host=%s port=%u", server ? h : "(null)", port);
+    netlog_line(line);
+    return real_WinHttpConnect(s, server, port, r);
+}
+typedef HINTERNETx (WINAPI *WinHttpOpenRequest_t)(HINTERNETx, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR*, DWORD);
+static WinHttpOpenRequest_t real_WinHttpOpenRequest;
+static HINTERNETx WINAPI hook_WinHttpOpenRequest(HINTERNETx c, LPCWSTR verb, LPCWSTR obj, LPCWSTR ver,
+                                                 LPCWSTR ref, LPCWSTR* acc, DWORD flags) {
+    char v[32] = {0}, o[512] = {0};
+    if (verb) WideCharToMultiByte(CP_UTF8, 0, verb, -1, v, sizeof(v) - 1, 0, 0);
+    if (obj)  WideCharToMultiByte(CP_UTF8, 0, obj,  -1, o, sizeof(o) - 1, 0, 0);
+    char line[700];
+    snprintf(line, sizeof(line), "WinHttpOpenRequest %s %s (flags=0x%lX)",
+             verb ? v : "GET", obj ? o : "/", (unsigned long)flags);
+    netlog_line(line);
+    return real_WinHttpOpenRequest(c, verb, obj, ver, ref, acc, flags);
+}
+
 static int mk(const char* dll, const char* fn, void* detour, void** orig) {
     HMODULE m = GetModuleHandleA(dll);
     if (!m) m = LoadLibraryA(dll);
@@ -92,7 +118,9 @@ static DWORD WINAPI netlog_thread(LPVOID p) {
     n += mk("ws2_32.dll", "GetAddrInfoW", (void*)hook_GetAddrInfoW, (void**)&real_GetAddrInfoW);
     n += mk("ws2_32.dll", "connect",      (void*)hook_connect,      (void**)&real_connect);
     n += mk("ws2_32.dll", "WSAConnect",   (void*)hook_WSAConnect,   (void**)&real_WSAConnect);
-    char line[80]; snprintf(line, sizeof(line), "netlog: %d/4 hooks installed", n);
+    n += mk("winhttp.dll", "WinHttpConnect",     (void*)hook_WinHttpConnect,     (void**)&real_WinHttpConnect);
+    n += mk("winhttp.dll", "WinHttpOpenRequest", (void*)hook_WinHttpOpenRequest, (void**)&real_WinHttpOpenRequest);
+    char line[80]; snprintf(line, sizeof(line), "netlog: %d/6 hooks installed", n);
     netlog_line(line);
     return 0;
 }
