@@ -11,6 +11,7 @@ request. Answers 200/404 so the client proceeds. Run on the PC before launching:
 Logs to capture.log next to this script and to stdout.
 """
 import datetime, json, os, socket, ssl, threading
+from urllib.parse import urlsplit, parse_qs
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CERT = os.path.join(HERE, "certs", "mock.crt")
@@ -46,17 +47,67 @@ def http_response(code, ctype, body):
     return (f"HTTP/1.1 {code}\r\nContent-Type: {ctype}\r\n"
             f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body
 
-SESSION_JSON = json.dumps({
-    "platformType": "uplay", "ticket": "MOCK_TICKET",
-    "twoFactorAuthenticationTicket": None,
-    "profileId": "00000000-0000-0000-0000-000000000001",
-    "userId": "00000000-0000-0000-0000-000000000001",
-    "nameOnPlatform": "LocalPlayer", "environment": "Prod",
-    "expiration": "2099-01-01T00:00:00.000Z",
-    "spaceId": "00000000-0000-0000-0000-000000000000",
-    "sessionId": "00000000-0000-0000-0000-000000000002",
-    "sessionKey": "bW9ja3Nlc3Npb25rZXk=", "rememberMeTicket": "MOCK_REMEMBER",
-}).encode()
+# Fixed identity for our local player. The spaceId is echoed back to the client
+# and reused by the space-parameters call, so keep it stable (non-zero).
+PROFILE_ID = "00000000-0000-0000-0000-000000000001"
+SPACE_ID   = "6b3f273e-3b1f-4f2a-9d4e-000000000001"  # XDefiant battlecat space (mock)
+SESSION_ID = "00000000-0000-0000-0000-000000000002"
+
+def _ts(dt):
+    # ubiservices timestamp style: 7 fractional digits + Z, e.g. 2020-07-24T21:15:48.7337442Z
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond:06d}0Z"
+
+def session_json():
+    now = datetime.datetime.utcnow()
+    exp = now + datetime.timedelta(days=3650)
+    return json.dumps({
+        "platformType": "uplay",
+        "ticket": "MOCK_TICKET",
+        "twoFactorAuthenticationTicket": None,
+        "profileId": PROFILE_ID,
+        "userId": PROFILE_ID,
+        "nameOnPlatform": "LocalPlayer",
+        "environment": "Prod",
+        "expiration": _ts(exp),
+        "spaceId": SPACE_ID,
+        "clientIp": "127.0.0.1",
+        "clientIpCountry": "US",
+        "serverTime": _ts(now),
+        "sessionId": SESSION_ID,
+        "sessionKey": "bW9ja3Nlc3Npb25rZXk=",
+        "rememberMeTicket": "MOCK_REMEMBER",
+    }).encode()
+
+def parameters_json(path):
+    """Build the ubiservices parameters envelope, echoing back every group the
+    client asked for in ?parameterGroups=... Each group is {"fields":{..},
+    "relatedPopulation":null}. We seed a few known-critical groups with sensible
+    values and leave the rest with empty fields so the client's parser accepts
+    the shape; its next parse error (if any) will name the specific fields it
+    still needs."""
+    q = parse_qs(urlsplit(path).query)
+    groups = []
+    for g in q.get("parameterGroups", []):
+        groups += [x for x in g.split(",") if x]
+    if not groups:
+        groups = ["us-staging"]
+    # per-group field seeds (best-effort; refined from client parse errors)
+    seeds = {
+        "battlecat-serverMaintenanceStatus": {
+            "isInMaintenance": False,
+            "maintenanceStatus": "none",
+            "status": "available",
+        },
+        "battlecat-serverEnvironmentSettings": {
+            "serverEnvironment": "prod",
+            "environment": "prod",
+        },
+        "us-staging": {"spaceId": SPACE_ID},
+    }
+    params = {}
+    for g in groups:
+        params[g] = {"fields": seeds.get(g, {}), "relatedPopulation": None}
+    return json.dumps({"parameters": params}).encode()
 
 def handle(conn, addr, ctx):
     peer = f"{addr[0]}:{addr[1]}"
@@ -102,11 +153,35 @@ def handle(conn, addr, ctx):
             log(f"    body: {body[:2000].decode('utf-8','replace')}")
         # respond
         method, path = (req.split(" ") + ["", ""])[:2]
+        pl = path.lower()
         if "/updates/" in path or path.endswith("manifest.json"):
             resp = http_response("404 Not Found", "text/html",
                                  b"<html><h1>Not Found</h1></html>")
-        elif "sessions" in path:
-            resp = http_response("200 OK", "application/json", SESSION_JSON)
+        elif "/parameters" in pl:
+            body_out = parameters_json(path)
+            log(f"    -> parameters ({len(body_out)} bytes): {body_out[:400].decode('utf-8','replace')}")
+            resp = http_response("200 OK", "application/json", body_out)
+        elif "session" in pl:        # /v3/profiles/session(s)
+            resp = http_response("200 OK", "application/json", session_json())
+        elif pl.endswith("/configuration") or "/configuration" in pl:
+            # application configuration; unknown schema -> minimal object
+            resp = http_response("200 OK", "application/json",
+                                 json.dumps({"configuration": {}}).encode())
+        elif "/policies" in pl:
+            resp = http_response("200 OK", "application/json",
+                                 json.dumps({"policies": []}).encode())
+        elif "/profiles" in pl:
+            # profile lookup: return our single local profile
+            resp = http_response("200 OK", "application/json", json.dumps({
+                "profiles": [{
+                    "profileId": PROFILE_ID, "userId": PROFILE_ID,
+                    "platformType": "uplay", "idOnPlatform": PROFILE_ID,
+                    "nameOnPlatform": "LocalPlayer",
+                }]
+            }).encode())
+        elif "/populations" in pl:
+            resp = http_response("200 OK", "application/json",
+                                 json.dumps({"populations": []}).encode())
         else:
             resp = http_response("200 OK", "application/json", b"{}")
         tls.sendall(resp)
