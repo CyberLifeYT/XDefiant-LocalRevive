@@ -327,6 +327,19 @@ long long UPC_InstallChunkListGet(void* rcx, void* rdx, void* r8, void* r9) {
     return UPC_OK;
 }
 
+// The frontend "wait for login" state polls for a signed-in user. The register
+// log shows UPC_UserGet(rcx=0, rdx=0, r8=<out UPC_User**>, r9=<const .rdata>).
+// Hand back a pointer to a large zeroed UPC_User so the client sees a present
+// user and advances toward ticket/login. Any field it requires that must be
+// non-null will surface as a crash whose faulting address = g_user + offset,
+// which tells us exactly which field to populate next.
+static char g_user[8192];  // stand-in UPC_User (zeroed)
+long long UPC_UserGet(void* rcx, void* rdx, void* r8, void* r9) {
+    stub_logv("UPC_UserGet", rcx, rdx, r8, r9);
+    if (r8) *(void**)r8 = g_user;
+    return UPC_OK;
+}
+
 STUB(UPC_AchievementImageFree)
 STUB(UPC_AchievementImageGet)
 STUB(UPC_AchievementListFree)
@@ -430,4 +443,3 @@ STUB(UPC_Update)
 STUB(UPC_UserFree)
 STUB(UPC_UserPlayedWithAdd)
 STUB(UPC_UserPlayedWithAdd_Extended)
-STUB(UPC_UserGet)
