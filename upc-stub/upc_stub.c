@@ -304,7 +304,18 @@ static unsigned int g_app_id = 0;   // captured from UPC_Init
 static const char* g_lang      = "en-US";
 static const char* g_uplay_id  = "80f33a39-e682-4d1f-b693-39267e890df2";
 static const char* g_name      = "LocalPlayer";
-static const char* g_ticket    = "LOCALREVIVE_TICKET";
+// Ubisoft Connect ticket is a JWT (header.payload.signature). A non-JWT string
+// is rejected by the ubiservices client locally before it ever hits the
+// network, which stalls the "Connecting" screen. This is a well-formed JWT
+// (sub=our uplay id, far-future exp); the signature is a placeholder our own
+// mock backend will accept.
+static const char* g_ticket =
+    "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiIsInZlciI6IjEifQ."
+    "eyJzdWIiOiI4MGYzM2EzOS1lNjgyLTRkMWYtYjY5My0zOTI2N2U4OTBkZjIiLCJuYW1lIjoiTG9j"
+    "YWxQbGF5ZXIiLCJpc3MiOiJ1YmlzZXJ2aWNlcyIsImF1ZCI6InViaXNlcnZpY2VzIiwiaWF0Ijox"
+    "NzAwMDAwMDAwLCJleHAiOjQxMDI0NDQ4MDAsInNlc3Npb25pZCI6IjAwMDAwMDAwLTAwMDAtMDAw"
+    "MC0wMDAwLTAwMDAwMDAwMDAwMSIsImVudiI6IlByb2QifQ."
+    "bG9jYWxyZXZpdmVzaWduYXR1cmUwMDAwMDAwMDAwMDAw";
 
 // UPC_Init(version, appId) -> UPC_InitResult_Ok(0).
 long long UPC_Init(void* rcx, void* rdx, void* r8, void* r9) {
