@@ -339,6 +339,50 @@ static void diag_dump(unsigned char* tgt, const char* label) {
               label, tgt, mbi.State, mbi.Protect, mbi.AllocationProtect, bytes);
 }
 
+// One-time diagnosis of WHY VirtualProtect(...RWX) was denied (err 5).
+static void diag_protect_denied(unsigned char* tgt) {
+    static long once = 0;
+    if (InterlockedCompareExchange(&once, 1, 0) != 0) return;
+
+    // (1) Arbitrary Code Guard (dynamic-code prohibition)?
+    typedef BOOL (WINAPI *pGPMP)(HANDLE, int, PVOID, SIZE_T);
+    pGPMP gp = (pGPMP)GetProcAddress(GetModuleHandleA("kernel32.dll"),
+                                     "GetProcessMitigationPolicy");
+    if (gp) {
+        // ProcessDynamicCodePolicy == 2; struct is one DWORD of flags.
+        DWORD dc = 0;
+        if (gp(GetCurrentProcess(), 2 /*ProcessDynamicCodePolicy*/, &dc, sizeof(dc)))
+            stub_logf("diag: ACG ProcessDynamicCodePolicy flags=%#lx "
+                      "(bit0 ProhibitDynamicCode, bit1 AllowThreadOptOut, bit2 AllowRemoteDowngrade)", dc);
+        else
+            stub_logf("diag: GetProcessMitigationPolicy(DynamicCode) failed err=%lu", GetLastError());
+    } else {
+        stub_logf("diag: GetProcessMitigationPolicy not available");
+    }
+
+    // (2) Which protections ARE allowed on this page?
+    DWORD old;
+    struct { DWORD p; const char* n; } tries[] = {
+        {PAGE_READWRITE,"RW"}, {PAGE_WRITECOPY,"WC"},
+        {PAGE_EXECUTE_WRITECOPY,"EWC"}, {PAGE_EXECUTE_READWRITE,"ERW"},
+    };
+    for (int i=0;i<4;i++) {
+        if (VirtualProtect(tgt, 1, tries[i].p, &old)) {
+            stub_logf("diag: VirtualProtect->%s OK (prev=%#lx); restoring", tries[i].n, old);
+            VirtualProtect(tgt, 1, old, &old);
+        } else {
+            stub_logf("diag: VirtualProtect->%s FAILED err=%lu", tries[i].n, GetLastError());
+        }
+    }
+
+    // (3) Anti-cheat modules present?
+    const char* mods[] = {"BEClient_x64.dll","BEClient.dll","BEService_x64.dll",
+                          "BEDaisy.sys","EasyAntiCheat.dll", NULL};
+    for (int i=0; mods[i]; i++)
+        if (GetModuleHandleA(mods[i]))
+            stub_logf("diag: anti-cheat module loaded: %s", mods[i]);
+}
+
 static DWORD WINAPI pin_patch_thread(LPVOID p) {
     unsigned char* base = (unsigned char*)GetModuleHandleA(NULL);
     const int N = (int)(sizeof(g_patches)/sizeof(g_patches[0]));
@@ -359,6 +403,7 @@ static DWORD WINAPI pin_patch_thread(LPVOID p) {
                     stub_logf("patch: %s (rva %#x) APPLIED", bp->label, bp->rva);
                 } else {
                     stub_logf("patch: %s VirtualProtect failed err=%lu", bp->label, GetLastError());
+                    diag_protect_denied(tgt);
                 }
                 bp->done = 1;
             } else {
@@ -383,7 +428,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
         InitializeCriticalSection(&g_lock);
         g_init = 1;
         DisableThreadLibraryCalls(h);
-        stub_log("=== DllMain PROCESS_ATTACH (build: patch v4 (RVA fix)) ===");
+        stub_log("=== DllMain PROCESS_ATTACH (build: patch v5 (protect diag)) ===");
         CloseHandle(CreateThread(NULL, 0, pin_patch_thread, NULL, 0, NULL));
         {   // log the game's launch command line: tells us which online flags
             // (-online / -login_ubiservices / -use_battlecat_flow ...) are set.
