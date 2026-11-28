@@ -200,12 +200,38 @@ static void stub_logv(const char* fn, void* a, void* b, void* c, void* d) {
 #define STUB(name) long long name(void* a, void* b, void* c, void* d) { \
     stub_logv(#name, a, b, c, d); return UPC_OK; }
 
+// ---- Real implementations for the getters on the startup path -------------
+// Arg layout learned empirically from the register log: for each of these the
+// context is RCX and the OUT pointer is RDX. The first-cut stub left RDX
+// untouched, so the client read a NULL context and crashed. Here we hand back
+// a non-null (zeroed) context object and valid-but-empty results.
+
+static char g_ctx[8192];        // stand-in UPC context object (zeroed)
+static char g_empty_list[256];  // zeroed list header => count 0, items NULL
+static unsigned int g_app_id = 0;   // real Ubisoft app id TBD; 0 is accepted here
+static const char* g_lang = "en-US";
+
+long long UPC_ContextCreate(void* rcx, void* rdx, void* r8, void* r9) {
+    stub_logv("UPC_ContextCreate", rcx, rdx, r8, r9);
+    if (rdx) *(void**)rdx = g_ctx;   // give the client a non-null handle
+    return UPC_OK;
+}
+long long UPC_ApplicationIdGet(void* rcx, void* rdx, void* r8, void* r9) {
+    stub_logv("UPC_ApplicationIdGet", rcx, rdx, r8, r9);
+    if (rdx) *(unsigned int*)rdx = g_app_id;
+    return UPC_OK;
+}
+long long UPC_InstallChunkListGet(void* rcx, void* rdx, void* r8, void* r9) {
+    stub_logv("UPC_InstallChunkListGet", rcx, rdx, r8, r9);
+    if (rdx) *(void**)rdx = g_empty_list;  // empty chunk list
+    return UPC_OK;
+}
+
 STUB(UPC_AchievementImageFree)
 STUB(UPC_AchievementImageGet)
 STUB(UPC_AchievementListFree)
 STUB(UPC_AchievementListGet)
 STUB(UPC_AchievementUnlock)
-STUB(UPC_ApplicationIdGet)
 STUB(UPC_AvatarFree)
 STUB(UPC_AvatarGet)
 STUB(UPC_BlacklistAdd)
@@ -213,7 +239,6 @@ STUB(UPC_BlacklistHas)
 STUB(UPC_BlacklistHas_Extended)
 STUB(UPC_CPUScoreGet)
 STUB(UPC_Cancel)
-STUB(UPC_ContextCreate)
 STUB(UPC_ContextFree)
 STUB(UPC_EmailGet)
 STUB(UPC_EmailGet_Extended)
@@ -233,16 +258,15 @@ STUB(UPC_IdGet)
 STUB(UPC_IdGet_Extended)
 STUB(UPC_Init)
 STUB(UPC_InstallChunkListFree)
-STUB(UPC_InstallChunkListGet)
 STUB(UPC_InstallChunksOrderUpdate)
 STUB(UPC_InstallChunksOrderUpdate_Extended)
 STUB(UPC_InstallChunksPresenceCheck)
 STUB(UPC_InstallLanguageGet)
 // Deepest call the client reaches before it exits — scan right here so we
 // beat the self-close, and still return Ok.
-long long UPC_InstallLanguageGet_Extended(void* a, void* b, void* c, void* d) {
-    stub_logv("UPC_InstallLanguageGet_Extended", a, b, c, d);
-    kick_scan();
+long long UPC_InstallLanguageGet_Extended(void* rcx, void* rdx, void* r8, void* r9) {
+    stub_logv("UPC_InstallLanguageGet_Extended", rcx, rdx, r8, r9);
+    if (rdx) *(const char**)rdx = g_lang;   // hand back "en-US"
     return UPC_OK;
 }
 STUB(UPC_LaunchApp)
