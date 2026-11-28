@@ -187,8 +187,18 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
 }
 
 #define UPC_OK 0
-// Generic stub: ignore all args (x64 passes them in registers), log, return Ok.
-#define STUB(name) long long name(void) { stub_log(#name); return UPC_OK; }
+
+// Log the first four x64 integer/pointer args (RCX, RDX, R8, R9). Declaring a
+// function with four void* params receives exactly those registers regardless
+// of the real arity; we only log the VALUES (never deref), so it is always
+// safe. This reveals which argument is the out-pointer each getter writes to.
+static void stub_logv(const char* fn, void* a, void* b, void* c, void* d) {
+    char line[256];
+    snprintf(line, sizeof(line), "%s(rcx=%p rdx=%p r8=%p r9=%p)", fn, a, b, c, d);
+    stub_log(line);
+}
+#define STUB(name) long long name(void* a, void* b, void* c, void* d) { \
+    stub_logv(#name, a, b, c, d); return UPC_OK; }
 
 STUB(UPC_AchievementImageFree)
 STUB(UPC_AchievementImageGet)
@@ -230,8 +240,8 @@ STUB(UPC_InstallChunksPresenceCheck)
 STUB(UPC_InstallLanguageGet)
 // Deepest call the client reaches before it exits — scan right here so we
 // beat the self-close, and still return Ok.
-long long UPC_InstallLanguageGet_Extended(void) {
-    stub_log("UPC_InstallLanguageGet_Extended");
+long long UPC_InstallLanguageGet_Extended(void* a, void* b, void* c, void* d) {
+    stub_logv("UPC_InstallLanguageGet_Extended", a, b, c, d);
     kick_scan();
     return UPC_OK;
 }
