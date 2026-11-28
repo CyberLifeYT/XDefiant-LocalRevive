@@ -20,12 +20,113 @@ static void stub_log(const char* fn) {
     LeaveCriticalSection(&g_lock);
 }
 
+// ---- In-process memory scanner -------------------------------------------
+// The stub is mapped into XDefiant.exe's address space, so after the packed
+// image unpacks we can read the whole process directly and harvest backend
+// URLs, host names and config keys into upc_endpoints.txt. No external dumper,
+// no debugger, no timing race.
+
+static const char* g_keywords[] = {
+    "http", "://", "ubi", "uplay", "ubisoft", "ubiservices", "onlineconfig",
+    "onlineservices", "127.0.0", "localhost", "matchmak", "ticket", "telemetr",
+    "dedicated", "listen", "session", "backend", "datacenter", "crowd",
+    "sdk.", "api.", "auth", "lobby", "connectivity", "prs-", "public-ws",
+    "demdex", "scalar", "party", "nadeo", "snowdrop", ".com", ".net", ".ubi",
+    NULL
+};
+
+static int ascii_lc_contains(const char* hay, const char* needle) {
+    for (; *hay; hay++) {
+        const char* h = hay; const char* n = needle;
+        while (*n) {
+            char a = *h, b = *n;
+            if (a >= 'A' && a <= 'Z') a += 32;
+            if (b >= 'A' && b <= 'Z') b += 32;
+            if (a != b) break;
+            h++; n++;
+        }
+        if (!*n) return 1;
+    }
+    return 0;
+}
+
+static int interesting(const char* s) {
+    for (int i = 0; g_keywords[i]; i++)
+        if (ascii_lc_contains(s, g_keywords[i])) return 1;
+    return 0;
+}
+
+static void emit(FILE* f, const unsigned char* base, const char* s) {
+    if (interesting(s)) fprintf(f, "%p  %s\n", (const void*)base, s);
+}
+
+static void scan_region(const unsigned char* base, SIZE_T size, FILE* f) {
+    char buf[1024];
+    // ASCII strings (printable run >= 5)
+    SIZE_T i = 0, n = 0;
+    for (i = 0; i < size; i++) {
+        unsigned char c = base[i];
+        if (c >= 0x20 && c <= 0x7E) {
+            if (n < sizeof(buf) - 1) buf[n++] = (char)c;
+        } else {
+            if (n >= 5) { buf[n] = 0; emit(f, base + i - n, buf); }
+            n = 0;
+        }
+    }
+    if (n >= 5) { buf[n] = 0; emit(f, base + size - n, buf); }
+    // UTF-16LE strings (ASCII char followed by 0x00)
+    n = 0;
+    for (i = 0; i + 1 < size; i += 2) {
+        unsigned char c = base[i], hi = base[i + 1];
+        if (hi == 0 && c >= 0x20 && c <= 0x7E) {
+            if (n < sizeof(buf) - 1) buf[n++] = (char)c;
+        } else {
+            if (n >= 5) { buf[n] = 0; emit(f, base + i - n * 2, buf); }
+            n = 0;
+        }
+    }
+    if (n >= 5) { buf[n] = 0; emit(f, base + size - n * 2, buf); }
+}
+
+static DWORD WINAPI scan_thread(LPVOID p) {
+    Sleep(25000);  // let the packer finish unpacking and the client reach init
+    stub_log("=== scan_thread: starting memory scan ===");
+    FILE* f = fopen("upc_endpoints.txt", "w");
+    if (!f) { stub_log("=== scan_thread: could not open output ==="); return 0; }
+    fprintf(f, "# XDefiant in-process memory scan (interesting strings only)\n");
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    unsigned char* addr = (unsigned char*)si.lpMinimumApplicationAddress;
+    unsigned char* maxa = (unsigned char*)si.lpMaximumApplicationAddress;
+    MEMORY_BASIC_INFORMATION mbi;
+    const DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                           PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                           PAGE_EXECUTE_WRITECOPY;
+    unsigned long long scanned = 0;
+    while (addr < maxa) {
+        if (VirtualQuery(addr, &mbi, sizeof(mbi)) == 0) break;
+        if (mbi.State == MEM_COMMIT &&
+            !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
+            (mbi.Protect & readable)) {
+            scan_region((const unsigned char*)mbi.BaseAddress, mbi.RegionSize, f);
+            scanned += mbi.RegionSize;
+        }
+        unsigned char* next = (unsigned char*)mbi.BaseAddress + mbi.RegionSize;
+        if (next <= addr) break;
+        addr = next;
+    }
+    fprintf(f, "# scan complete: %llu bytes committed\n", scanned);
+    fclose(f);
+    stub_log("=== scan_thread: scan complete ===");
+    return 0;
+}
+
 BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
     if (reason == DLL_PROCESS_ATTACH) {
         InitializeCriticalSection(&g_lock);
         g_init = 1;
         DisableThreadLibraryCalls(h);
         stub_log("=== DllMain PROCESS_ATTACH ===");
+        CloseHandle(CreateThread(NULL, 0, scan_thread, NULL, 0, NULL));
     }
     return TRUE;
 }
