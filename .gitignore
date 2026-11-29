@@ -1,0 +1,9 @@
+# Never commit game files
+*.exe
+*.dll
+*.sdf*
+*.pem
+dumps/
+
+# build outputs
+upc-stub/*.dll
