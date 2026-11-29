@@ -149,7 +149,7 @@ static DWORD WINAPI scan_thread(LPVOID p) {
 // mode SKIP: emulate `return rax` (pop return addr, don't run the function).
 // mode SETRAX: set rax, then let the hooked INSTRUCTION execute once (RF) and
 //   continue — used to override a value mid-function without skipping anything.
-enum { HK_SKIP = 0, HK_SETRAX = 1 };
+enum { HK_SKIP = 0, HK_SETRAX = 1, HK_LOGPTR = 2 };
 struct hw_hook { const char* label; unsigned rva; DWORD64 rax; int mode; LONG hits; };
 static struct hw_hook g_hooks[] = {
     // Let X509_verify_cert RUN (so it builds ctx->chain; skipping it crashed
@@ -158,8 +158,32 @@ static struct hw_hook g_hooks[] = {
     {"verify result -> 1",   0x3fba871, 1, HK_SETRAX, 0}, // mov ebp,eax : force eax=1
     {"verify_result -> OK",  0x3fba886, 0, HK_SETRAX, 0}, // mov [s+0x668],eax : force eax=0 (X509_V_OK)
     {"Curl_pin -> CURLE_OK", 0x3bc3ce0, 0, HK_SKIP,   0}, // pin leaf: skip, return 0
+    // DIAGNOSTIC (read-only): WebSocketClient::openConnection entry. If this
+    // fires, the client reached ws-open; we log the url arg (RCX/RDX/R8 as
+    // candidate C-strings / std::string buffers) to learn the real ws url.
+    // If it never fires, login fails BEFORE ws-open (url-build/config problem).
+    {"WS openConnection",    0x41cc5e0, 0, HK_LOGPTR, 0},
 };
 static unsigned char* g_img_base = NULL;
+
+// Log a candidate C-string at p, validating the page is committed+readable so a
+// bad pointer can't fault us inside the VEH. Bounds to the committed region and
+// to printable ASCII.
+static void log_cstr_safe(const char* tag, const void* p) {
+    if (!p) { stub_logf("    %s = (null)", tag); return; }
+    MEMORY_BASIC_INFORMATION mbi;
+    DWORD ok = PAGE_READONLY|PAGE_READWRITE|PAGE_EXECUTE_READ|
+               PAGE_EXECUTE_READWRITE|PAGE_WRITECOPY|PAGE_EXECUTE_WRITECOPY;
+    if (!VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
+        !(mbi.Protect & ok)) { return; }
+    const char* s = (const char*)p;
+    const char* end = (const char*)mbi.BaseAddress + mbi.RegionSize;
+    char buf[300]; int n = 0;
+    while (n < 290 && (s + n) < end && s[n] >= 0x20 && (unsigned char)s[n] < 0x7f) {
+        buf[n] = s[n]; n++;
+    }
+    if (n >= 4) { buf[n] = 0; stub_logf("    %s -> \"%s\"", tag, buf); }
+}
 
 // Vectored exception handler: the client faults ~1s after init. We run the
 // scan *inside* the handler so the faulting thread is frozen at the crash
@@ -179,6 +203,26 @@ static LONG CALLBACK veh(PEXCEPTION_POINTERS ep) {
                         c->Rax  = g_hooks[i].rax;         // return value
                         c->Rip  = *(DWORD64*)c->Rsp;      // pop return address
                         c->Rsp += 8;                      // ... off the stack
+                    } else if (g_hooks[i].mode == HK_LOGPTR) {
+                        // read-only probe: log candidate string args, then let
+                        // the function run normally (don't disturb execution).
+                        LONG n = InterlockedIncrement(&g_hooks[i].hits);
+                        if (n <= 4) {
+                            stub_logf("hwbp: %s entry (hit %ld) rcx=%p rdx=%p r8=%p r9=%p",
+                                      g_hooks[i].label, n, (void*)c->Rcx, (void*)c->Rdx,
+                                      (void*)c->R8, (void*)c->R9);
+                            // char* or SSO std::string buffer at the reg itself:
+                            log_cstr_safe("rcx*", (void*)c->Rcx);
+                            log_cstr_safe("rdx*", (void*)c->Rdx);
+                            log_cstr_safe("r8*",  (void*)c->R8);
+                            // large std::string: data pointer at *(reg):
+                            if (c->Rdx) log_cstr_safe("[rdx]", *(void**)c->Rdx);
+                            if (c->Rcx) log_cstr_safe("[rcx]", *(void**)c->Rcx);
+                            if (c->R8)  log_cstr_safe("[r8]",  *(void**)c->R8);
+                        }
+                        c->EFlags |= 0x10000;             // RF: run instruction, don't re-trigger
+                        c->Dr6 = 0;
+                        return EXCEPTION_CONTINUE_EXECUTION;
                     } else { // HK_SETRAX: override rax, run the instruction once
                         c->Rax    = g_hooks[i].rax;
                         c->EFlags |= 0x10000;             // RF: don't re-trigger on this insn
@@ -459,9 +503,10 @@ static void hwbp_arm_all(unsigned char* base, int* out_armed, int* out_kept) {
                 c.Dr0 = (DWORD64)(base + g_hooks[0].rva);
                 c.Dr1 = (DWORD64)(base + g_hooks[1].rva);
                 c.Dr2 = (DWORD64)(base + g_hooks[2].rva);
-                // DR7: enable L0/L1/L2 (bits 0,2,4 = 0x15); clear RW/LEN fields
-                // for DR0-DR2 (bits 16-27) => execute breakpoints, length 1.
-                c.Dr7 = (c.Dr7 & ~(DWORD64)0x0fff00ffULL) | 0x15ULL;
+                c.Dr3 = (DWORD64)(base + g_hooks[3].rva);
+                // DR7: enable L0/L1/L2/L3 (bits 0,2,4,6 = 0x55); clear RW/LEN
+                // fields for DR0-DR3 (bits 16-31) => execute breakpoints, len 1.
+                c.Dr7 = (c.Dr7 & ~(DWORD64)0xffff00ffULL) | 0x55ULL;
                 c.Dr6 = 0;
                 c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
                 if (SetThreadContext(h, &c)) {
@@ -483,7 +528,8 @@ static void hwbp_arm_all(unsigned char* base, int* out_armed, int* out_kept) {
 static DWORD WINAPI hwbp_arm_thread(LPVOID p) {
     unsigned char* base = (unsigned char*)GetModuleHandleA(NULL);
     g_img_base = base;
-    stub_logf("hwbp: arm thread start base=%p DR0=%p DR1=%p DR2=%p", base,
+    stub_logf("hwbp: arm thread start base=%p DR3(wsopen)=%p DR0=%p DR1=%p DR2=%p",
+              base, base + g_hooks[3].rva,
               base + g_hooks[0].rva, base + g_hooks[1].rva, base + g_hooks[2].rva);
     int last_armed = -2, last_kept = -2, logged = 0;
     for (int i = 0; i < 4000; i++) {          // ~1000s of coverage, 250ms steps
@@ -543,7 +589,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
         InitializeCriticalSection(&g_lock);
         g_init = 1;
         DisableThreadLibraryCalls(h);
-        stub_log("=== DllMain PROCESS_ATTACH (build: hwbp v7 (run+override)) ===");
+        stub_log("=== DllMain PROCESS_ATTACH (build: hwbp v8 (ws-open probe DR3)) ===");
         CloseHandle(CreateThread(NULL, 0, pin_patch_thread, NULL, 0, NULL));
         {   // log the game's launch command line: tells us which online flags
             // (-online / -login_ubiservices / -use_battlecat_flow ...) are set.

@@ -99,25 +99,11 @@ def parameters_json(path):
     if not groups:
         groups = ["us-staging"]
 
-    # URL templates (several likely key spellings -> our ws url). Pointing at the
-    # real ws host which the DLL redirects to us.
-    url_fields = {
-        "websocket": WS_URL,
-        "webSocket": WS_URL,
-        "websocketUrl": WS_URL,
-        "webSocketUrl": WS_URL,
-        "connectionUrl": WS_URL,
-        "notificationUrl": WS_URL,
-        "notifications": WS_URL,
-        "connection": WS_URL,
-        "realtime": WS_URL,
-    }
+    # Clean baseline: empty us-sdkClientUrls (client uses its compiled defaults,
+    # which is the healthiest state observed). Seeding it with guessed ws URLs
+    # regressed the client to fail faster, so we don't. We keep a diagnostic DLL
+    # probe to learn the real ws URL instead of guessing here.
     seeds = {
-        "us-sdkClientUrls": url_fields,
-        "us-sdkClientSettingsWebSocketGame": {"url": WS_URL, "webSocketUrl": WS_URL, "enabled": True},
-        "us-sdkClientSettingsWebSocketInternal": {"url": WS_URL, "webSocketUrl": WS_URL, "enabled": True},
-        "us-sdkClientNotificationsGame": {"url": WS_URL, "webSocketUrl": WS_URL},
-        "us-sdkClientNotificationsInternal": {"url": WS_URL, "webSocketUrl": WS_URL},
         "battlecat-serverMaintenanceStatus": {
             "isInMaintenance": False, "maintenanceStatus": "none",
             "status": "available", "inMaintenance": False,
